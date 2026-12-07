@@ -16,14 +16,17 @@
 // ---------------- Build switches ----------------
 #define USE_MODEL        1   // 1 = run the Edge Impulse model, 0 = no model
 #define FAKE_DETECTIONS  0   // only when USE_MODEL is 0: pretend to see an X every 20 s
-#define ENABLE_WIFI      0   // 1 = start the Wi-Fi status page (needs batteries)
+#define ENABLE_WIFI      1   // 1 = start the Wi-Fi status page (needs batteries)
+#define ENABLE_LEDS      1   // 1 = WS2812 ring feedback (set 0 to disable if the LED library misbehaves)
 
 #if USE_MODEL
 #include <roboquest_inferencing.h>
 #endif
 #if ENABLE_WIFI
 #include <WiFi.h>
-#include <WebServer.h>
+#endif
+#if ENABLE_LEDS
+#include "Freenove_WS2812_Lib_for_ESP32.h"
 #endif
 
 extern PCA9685 pca9685;  // motor driver object created in the Freenove file
@@ -35,23 +38,25 @@ const int M1_IN1 = 15, M1_IN2 = 14, M2_IN1 = 9, M2_IN2 = 8;
 const int M3_IN1 = 12, M3_IN2 = 13, M4_IN1 = 10, M4_IN2 = 11;
 
 // ---------------- Tuning ----------------
-const int SPEED_FWD = 1100, TURN_FAST = 2400, TURN_BACK = 1500;   // line following (out of 4095)
+const int SPEED_FWD = 900, TURN_FAST = 2400, TURN_BACK = 1500;   // line following (out of 4095)
 const int PIVOT_SPEED = 2200;                                     // turning on the spot while aligning
 const unsigned long LOST_TIMEOUT_MS = 1000;
 const float STOP_CM = 18.0, EMERGENCY_CM = 10.0, CLEAR_CM = 26.0; // obstacle distances
 
 const float MIN_CONF = 0.50;        // ignore detections the model is less sure about than this
 const int   CX_SIGN = 1;            // change to -1 if the robot turns AWAY from the card while aligning
-const float ALIGN_TOL = 0.12;       // "centred" means within 12% of half the picture width
-const float KP = 110.0, KI = 8.0, KD = 40.0;  // PID gains; output is a turn pulse length in milliseconds
-const int PULSE_MIN_MS = 35, PULSE_MAX_MS = 160;
+const float ALIGN_TOL = 0.20;       // "centred enough" — accept sooner so we don't lose the card hunting
+const float KP = 80.0, KI = 8.0, KD = 40.0;   // PID gains; output is a turn pulse length in milliseconds
+const int PULSE_MIN_MS = 35, PULSE_MAX_MS = 90;
+const long MAX_ALIGN_TURN_MS = 900; // stop aligning once we've pivoted this much total, so we keep our bearings
 const int INSPECT_FRAMES = 4;                  // pictures taken standing still before deciding
 const unsigned long ALIGN_TIMEOUT_MS = 12000;
-const unsigned long COOLDOWN_MS = 5000;        // after a card is handled, drive on this long before looking again
+const unsigned long COOLDOWN_MS = 2000;        // after a card is handled, drive on this long before looking again (5000 was ~3/4 of a lap on the small oval, so the next cards were passed blind)
 const unsigned long FALSE_ALARM_MS = 1500;     // shorter pause after a sighting that was not confirmed
-const unsigned long LOOK_EVERY_MS = 1200;      // drive this long, then stop for a sharp look
+const unsigned long LOOK_EVERY_MS = 500;      // drive this long, then stop for a sharp look (lower = looks more often, misses fewer cards but slower/jerkier; raise toward 800 if the run is too slow)
 const int LOOK_FRAMES = 2;                     // pictures per routine look when nothing is seen
-const int MISSION_TARGET = 3;                  // treasures to find before the mission is complete
+const long TURN_CLEAR_MS = 200;                // net steering time after a card that proves we now face a new direction
+const int MISSION_TARGET = 2;                  // treasures to find before the mission is complete
 
 // ---------------- Shared data ----------------
 enum Label : uint8_t { LBL_NONE = 0, LBL_X = 1, LBL_DECOY = 2 };
@@ -72,6 +77,31 @@ volatile int treasures = 0, decoys = 0, falseAlarms = 0;
 volatile float sonarCm = -1;
 volatile bool blocked = false;
 bool cameraOk = false;
+
+// ---------------- LED ring (WS2812, 12 LEDs on GPIO 32) ----------------
+#if ENABLE_LEDS
+#define LEDS_COUNT 12
+#define LEDS_PIN   32
+Freenove_ESP32_WS2812 strip(LEDS_COUNT, LEDS_PIN, 0, TYPE_GRB);
+void leds(int r, int g, int b) {
+  for (int i = 0; i < LEDS_COUNT; i++) strip.setLedColorData(i, r, g, b);
+  strip.show();
+}
+void showStateLeds(State s) {
+  switch (s) {
+    case ST_FOLLOW:   leds(0, 0, 120);   break;  // blue: searching
+    case ST_INSPECT:  leds(150, 70, 0);  break;  // amber: looking
+    case ST_ALIGN:    leds(150, 70, 0);  break;  // amber: aligning
+    case ST_FOUND:    leds(0, 200, 0);   break;  // green: treasure
+    case ST_RETURN:   leds(0, 0, 120);   break;  // blue
+    case ST_COOLDOWN: leds(40, 40, 40);  break;  // dim white
+    case ST_DONE:     leds(0, 200, 0);   break;  // green: complete
+  }
+}
+#else
+void leds(int, int, int) {}
+void showStateLeds(State) {}
+#endif
 
 // ---------------- Low-level helpers ----------------
 int readTracker() {
@@ -101,6 +131,12 @@ void setMotor(int in1, int in2, int speed, int direction) {
 }
 
 void drive(int left, int right) {   // left pair, right pair; positive = forward
+  // Only talk to the motor driver when the command changes (refreshed every 200 ms). Repeating the same
+  // 8 I2C writes every 10 ms kept core 1 busy for nothing and left less time for the Wi-Fi status page.
+  static int lastL = 99999, lastR = 99999;
+  static unsigned long lastWr = 0;
+  if (left == lastL && right == lastR && millis() - lastWr < 200) return;
+  lastL = left; lastR = right; lastWr = millis();
   setMotor(M1_IN1, M1_IN2, left,  MOTOR_1_DIRECTION);
   setMotor(M2_IN1, M2_IN2, left,  MOTOR_2_DIRECTION);
   setMotor(M3_IN1, M3_IN2, right, MOTOR_3_DIRECTION);
@@ -115,7 +151,17 @@ enum Dir { STRAIGHT, LEFT, RIGHT };
 Dir lastDir = STRAIGHT;
 unsigned long lastSeenMs = 0;
 
+// Net time spent steering left (-) or right (+) since the last handled card. Small corrections on a
+// straight cancel out; going round a corner builds it up. Used to tell "same card again" from "new card".
+volatile long turnBal = 0;
+unsigned long lastSteerMs = 0;
+Dir lastSteer = STRAIGHT;
+
 void steer(Dir d) {
+  unsigned long now = millis();
+  long dt = (long)(now - lastSteerMs);
+  if (dt < 100) { if (lastSteer == LEFT) turnBal -= dt; else if (lastSteer == RIGHT) turnBal += dt; }
+  lastSteerMs = now; lastSteer = d;
   if (d == LEFT)       drive(-TURN_BACK, TURN_FAST);
   else if (d == RIGHT) drive(TURN_FAST, -TURN_BACK);
   else                 drive(SPEED_FWD, SPEED_FWD);
@@ -129,6 +175,19 @@ void followLine() {
   else if (t == 4 || t == 6)      { lastDir = RIGHT;    lastSeenMs = millis(); steer(RIGHT); }
   else if (millis() - lastSeenMs < LOST_TIMEOUT_MS) { steer(lastDir); }
   else                            { drive(0, 0); }
+}
+
+bool lineVisible() { int t = readTracker(); return t > 0 && t < 7; }
+
+// After turning on the spot the sensors may no longer be over the line. Sweep left and right
+// in growing steps until the line is seen again, instead of driving off blind.
+void reacquireLine() {
+  for (int k = 1; k <= 8 && !lineVisible(); k++) {
+    pivot((k % 2) ? -1 : 1);
+    vTaskDelay(pdMS_TO_TICKS(50 * k));
+    drive(0, 0);
+    vTaskDelay(pdMS_TO_TICKS(60));
+  }
 }
 
 // ---------------- Obstacle check ----------------
@@ -166,9 +225,13 @@ void controlTask(void*) {
   bool ignoreObstacle = false;                       // true while driving past a card we have identified
   bool routineLook = false;                          // true when we stopped on the timer, not for a sighting
   unsigned long lastLookMs = millis();
+  bool mustClear = false;                            // true after a card: the same card must not be counted again
+  Label lastCard = LBL_NONE;
   lastSeenMs = millis();
 
   for (;;) {
+    static int lastLed = -1;
+    if ((int)state != lastLed) { showStateLeds(state); lastLed = (int)state; }  // LED follows the state
     Detection d;
     bool newFrame = xQueueReceive(detQ, &d, 0) == pdTRUE;
 
@@ -201,32 +264,44 @@ void controlTask(void*) {
         framesSeen++;
         if (d.label == LBL_X)     { votesX++; prevErr = d.cx; }
         if (d.label == LBL_DECOY) votesDecoy++;
-        if (votesX >= 2) {                             // confirmed treasure: line up with it
-          integ = 0; okFrames = 0; lostFrames = 0; skipFrames = 0; netTurnMs = 0;
-          state = ST_ALIGN; stateSince = millis();
-        } else if (votesDecoy >= 2) {                  // confirmed decoy: note it and drive on
-          decoys = decoys + 1;
-          tone_(400, 250);
-          ignoreObstacle = true; cooldownMs = COOLDOWN_MS;
-          lastSeenMs = millis();
-          state = ST_COOLDOWN; stateSince = millis();
-        } else if (routineLook && votesX + votesDecoy == 0 && framesSeen >= LOOK_FRAMES) {
-          lastLookMs = millis(); lastSeenMs = millis();   // nothing there: drive on
+        if (routineLook && votesX + votesDecoy == 0 && framesSeen >= LOOK_FRAMES) {
+          lastLookMs = millis(); lastSeenMs = millis();   // routine look, nothing there: drive on
+          mustClear = false;                              // the last card is out of view
           state = ST_FOLLOW; stateSince = millis();
-        } else if (framesSeen >= INSPECT_FRAMES) {     // not confirmed: false alarm
-          falseAlarms = falseAlarms + 1;
-          ignoreObstacle = false; cooldownMs = FALSE_ALARM_MS;
-          lastSeenMs = millis(); lastLookMs = millis();
-          state = ST_COOLDOWN; stateSince = millis();
+        } else if (framesSeen >= INSPECT_FRAMES) {     // looked enough: let the majority label win
+          Label seen = (votesX >= 2 && votesX > votesDecoy) ? LBL_X
+                     : (votesDecoy >= 2 && votesDecoy > votesX) ? LBL_DECOY : LBL_NONE;
+          if (mustClear && seen != LBL_NONE && seen == lastCard && labs(turnBal) < TURN_CLEAR_MS) {
+            // same kind of card, still in view, and we have not turned since: it is the card we just handled
+            ignoreObstacle = true; cooldownMs = FALSE_ALARM_MS;
+            lastSeenMs = millis(); lastLookMs = millis();
+            state = ST_COOLDOWN; stateSince = millis();
+          } else if (votesX >= 2 && votesX > votesDecoy) {           // mostly X -> treasure
+            integ = 0; okFrames = 0; lostFrames = 0; skipFrames = 0; netTurnMs = 0;
+            state = ST_ALIGN; stateSince = millis();
+          } else if (votesDecoy >= 2 && votesDecoy > votesX) { // mostly decoy -> note it, drive on
+            decoys = decoys + 1;
+            lastCard = LBL_DECOY; mustClear = true; turnBal = 0;
+            leds(200, 0, 0);                             // red flash for a decoy
+            tone_(400, 250);
+            ignoreObstacle = true; cooldownMs = COOLDOWN_MS;
+            lastSeenMs = millis();
+            state = ST_COOLDOWN; stateSince = millis();
+          } else {                                       // unsure (too few votes or a tie): no sound, move on
+            if (!routineLook) falseAlarms = falseAlarms + 1;
+            ignoreObstacle = false; cooldownMs = FALSE_ALARM_MS;
+            lastSeenMs = millis(); lastLookMs = millis();
+            state = ST_COOLDOWN; stateSince = millis();
+          }
         }
         break;
 
-      case ST_ALIGN:   // standing still; turn in short pulses until the card is centred in the picture
-        if (millis() - stateSince > ALIGN_TIMEOUT_MS) { state = ST_RETURN; stateSince = millis(); break; }
+      case ST_ALIGN:   // standing still; turn in short pulses to centre the card, then always count it
+        if (millis() - stateSince > ALIGN_TIMEOUT_MS) { state = ST_FOUND; stateSince = millis(); break; }  // took too long: still count the confirmed treasure
         if (!newFrame) break;
         if (skipFrames > 0) { skipFrames--; break; }   // ignore a picture taken while we were turning
         if (d.label != LBL_X) {
-          if (++lostFrames >= 4) { state = ST_RETURN; stateSince = millis(); }
+          if (++lostFrames >= 8) { state = ST_FOUND; stateSince = millis(); }   // lost sight, but it was already confirmed: count it, don't abandon it
           break;
         }
         lostFrames = 0;
@@ -247,6 +322,7 @@ void controlTask(void*) {
           vTaskDelay(pdMS_TO_TICKS(pulse));
           drive(0, 0);
           netTurnMs += dir * pulse;
+          if (labs(netTurnMs) > MAX_ALIGN_TURN_MS) { state = ST_FOUND; stateSince = millis(); break; }  // turned far enough; count it before we lose our bearings
           skipFrames = 1;
         }
         break;
@@ -254,23 +330,27 @@ void controlTask(void*) {
       case ST_FOUND:
         drive(0, 0);
         treasures = treasures + 1;
+        lastCard = LBL_X; mustClear = true; turnBal = 0;
         tone_(1000, 100); tone_(1500, 100); tone_(2000, 200);
         state = (treasures >= MISSION_TARGET) ? ST_DONE : ST_RETURN;
         stateSince = millis();
         if (state == ST_DONE) { vTaskDelay(pdMS_TO_TICKS(300)); tone_(2000, 150); tone_(2500, 150); tone_(3000, 400); }
         break;
 
-      case ST_RETURN: {  // turn back the other way until the middle sensor is over the line again
-        int t = readTracker();
-        bool onLine = t >= 0 && (t & 0x02);
-        if (netTurnMs == 0 || onLine || millis() - stateSince > 3000) {
+      case ST_RETURN: {  // undo the alignment turn so we face our original heading again
+        if (labs(netTurnMs) < 40 || millis() - stateSince > 3000) {
           drive(0, 0);
-          lastDir = netTurnMs > 0 ? LEFT : (netTurnMs < 0 ? RIGHT : STRAIGHT);
+          reacquireLine();                     // make sure the sensors are back over the line before driving
+          lastDir = STRAIGHT;
           lastSeenMs = millis();
-          ignoreObstacle = true; cooldownMs = COOLDOWN_MS;   // what is ahead is a card we know about
+          ignoreObstacle = true; cooldownMs = COOLDOWN_MS;   // what is ahead is a card we already handled
           state = ST_COOLDOWN; stateSince = millis();
         } else {
-          pivot(netTurnMs > 0 ? -1 : 1);
+          int dir = netTurnMs > 0 ? -1 : 1;    // pivot opposite to the way we aligned
+          pivot(dir);
+          vTaskDelay(pdMS_TO_TICKS(60));
+          drive(0, 0);
+          netTurnMs += dir * 60;               // unwind the accumulated turn back toward zero
         }
         break;
       }
@@ -340,10 +420,28 @@ void runModel(camera_fb_t* fb, Detection& d) {
 }
 #endif
 
+// The model is the single biggest power/heat source on the board, so we only run it in the
+// states that actually look at cards (FOLLOW, INSPECT, ALIGN). In FOUND/RETURN/COOLDOWN/DONE
+// the camera core rests instead of classifying flat out. This cuts current draw (and the heat
+// in the regulator under the ESP) whenever the robot is driving past a card or has finished.
+static inline bool visionNeeded(State s) {
+  return s == ST_FOLLOW || s == ST_INSPECT || s == ST_ALIGN;
+}
+
 void visionTask(void*) {
   uint32_t frame = 0;
   for (;;) {
     if (!cameraOk) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
+
+    if (!visionNeeded(state)) {            // nothing to look for right now: let the core idle
+      Detection none = {LBL_NONE, 0, 0, ++frame, 0};
+      xQueueOverwrite(detQ, &none);        // clear any stale sighting so FOLLOW doesn't re-trigger on it
+      lastDet.label = LBL_NONE; lastDet.cx = 0; lastDet.conf = 0;
+      lastDet.frame = none.frame; lastDet.inferMs = 0;
+      vTaskDelay(pdMS_TO_TICKS(150));
+      continue;
+    }
+
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
     Detection d = {LBL_NONE, 0, 0, ++frame, 0};
@@ -389,26 +487,130 @@ bool cameraSetup() {
 
 // ---------------- Optional Wi-Fi status page ----------------
 #if ENABLE_WIFI
-WebServer server(80);
-const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RoboQuest</title><style>body{font-family:sans-serif;background:#111;color:#eee;text-align:center}
-td{padding:8px 18px;font-size:20px;text-align:left}</style></head><body><h2>RoboQuest mission</h2>
-<table style="margin:auto"><tr><td>State</td><td id="s"></td></tr><tr><td>Treasures found</td><td id="t"></td></tr>
-<tr><td>Decoys ignored</td><td id="d"></td></tr><tr><td>Distance ahead</td><td id="c"></td></tr>
-<tr><td>Camera sees</td><td id="l"></td></tr><tr><td>Model time</td><td id="i"></td></tr></table>
-<script>async function u(){try{const j=await(await fetch('/status')).json();
-s.textContent=j.state+(j.blocked?' (blocked)':'');t.textContent=j.treasures+' / '+j.target;d.textContent=j.decoys;
-c.textContent=j.cm<0?'clear':j.cm.toFixed(0)+' cm';l.textContent=j.label;i.textContent=j.ms+' ms';}catch(e){}
-setTimeout(u,500);}u();</script></body></html>)HTML";
+// A very small web server of our own. The stock Arduino WebServer talks to ONE connection at a time and
+// waits (up to seconds) on a connection that is open but silent, so a second device or a spare browser
+// connection froze the dashboard. This one looks after several connections at once and never waits.
+WiFiServer web(80);
+const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>RoboQuest</title><style>
+*{box-sizing:border-box;margin:0}body{font-family:-apple-system,system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:18px;max-width:520px;margin:auto}
+h1{font-size:26px;font-weight:600}.live{float:right;font-size:12px;color:#2ea043;transition:opacity .3s}
+.sub{color:#8b949e;font-size:13px;margin:2px 0 16px}
+.badge{display:inline-block;padding:7px 18px;border-radius:999px;font-size:16px;font-weight:600;background:#1f6feb;color:#fff;transition:background .3s}
+.bar{height:16px;background:#21262d;border-radius:999px;overflow:hidden;margin:16px 0 6px}.fill{height:100%;width:0;background:#2ea043;transition:width .4s}
+.prog{font-size:13px;color:#8b949e}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
+.cell{background:#161b22;border:1px solid #21262d;border-radius:12px;padding:12px 14px}
+.k{font-size:12px;color:#8b949e}.v{font-size:22px;font-weight:600;margin-top:3px}
+.chip{display:inline-block;padding:3px 12px;border-radius:999px;font-size:16px;font-weight:600}
+.done{display:none;background:#2ea043;color:#fff;text-align:center;padding:16px;border-radius:12px;font-size:19px;font-weight:600;margin-top:16px;letter-spacing:1px}
+</style></head><body>
+<h1>RoboQuest<span class="live" id="live">LIVE</span></h1><div class="sub">Edge-AI autonomous treasure hunt</div>
+<div><span class="badge" id="st">...</span></div>
+<div class="bar"><div class="fill" id="fill"></div></div><div class="prog" id="prog"></div>
+<div class="grid">
+<div class="cell"><div class="k">Treasures found</div><div class="v" id="t">0</div></div>
+<div class="cell"><div class="k">Decoys ignored</div><div class="v" id="d">0</div></div>
+<div class="cell"><div class="k">Camera sees</div><div class="v"><span class="chip" id="see">-</span></div></div>
+<div class="cell"><div class="k">Distance ahead</div><div class="v" id="cm">-</div></div>
+<div class="cell"><div class="k">Model time</div><div class="v" id="ms">-</div></div>
+<div class="cell"><div class="k">Uptime</div><div class="v" id="up">-</div></div>
+</div>
+<div class="done" id="done">MISSION COMPLETE</div>
+<div class="prog" id="dbg" style="margin-top:14px"></div>
+<script>
+var C={FOLLOW:'#1f6feb',INSPECT:'#d29922',ALIGN:'#d29922',FOUND:'#2ea043',RETURN:'#1f6feb',COOLDOWN:'#6e7681',DONE:'#2ea043'};
+function g(i){return document.getElementById(i)}
+var busy=false,okN=0,failN=0,lastOk=Date.now(),rt=0,rg=0,rs=0,rc=0;
+function dbg(){g('dbg').textContent='link: reply '+rt+' ms | ok '+okN+' | failed '+failN+' | last update '+((Date.now()-lastOk)/1000).toFixed(1)+' s ago | robot gap '+rg+' ms | served '+rs+' | clients '+rc}
+setInterval(dbg,200);
+async function u(){if(busy)return;busy=true;var t0=Date.now();var ac=new AbortController();var to=setTimeout(function(){ac.abort()},4000);try{
+var j=await(await fetch('/status?t='+Date.now(),{signal:ac.signal,cache:'no-store'})).json();
+g('st').textContent=j.state+(j.blocked?' - blocked':'');
+g('st').style.background=j.blocked?'#da3633':(C[j.state]||'#6e7681');
+g('t').textContent=j.treasures;g('d').textContent=j.decoys;
+g('fill').style.width=(100*j.treasures/j.target)+'%';
+g('prog').textContent=j.treasures+' of '+j.target+' treasures   |   '+j.fa+' false alarms';
+var s=g('see');
+if(j.label=='X (treasure)'){s.textContent='X  '+(100*j.conf).toFixed(0)+'%';s.style.background='#2ea043';s.style.color='#fff'}
+else if(j.label=='decoy'){s.textContent='decoy  '+(100*j.conf).toFixed(0)+'%';s.style.background='#d29922';s.style.color='#000'}
+else{s.textContent='nothing';s.style.background='#21262d';s.style.color='#8b949e'}
+g('cm').textContent=j.cm<0?'clear':j.cm.toFixed(0)+' cm';
+g('ms').textContent=j.ms+' ms';g('up').textContent=j.up+' s';
+g('done').style.display=j.state=='DONE'?'block':'none';
+g('live').style.opacity=1;okN++;lastOk=Date.now();rt=lastOk-t0;rg=j.gap;rs=j.srv;rc=j.sta;
+}catch(e){g('live').style.opacity=0.15;failN++}
+clearTimeout(to);busy=false}
+setInterval(u,250);u();
+document.addEventListener('visibilitychange',function(){if(!document.hidden)u()});
+</script></body></html>)HTML";
 
-void handleStatus() {
+volatile uint32_t loopGapMax = 0;   // longest pause between two runs of loop() since the last status reply
+uint32_t servedCount = 0;
+
+void sendStatus(WiFiClient& c) {
   const char* names[] = {"nothing", "X (treasure)", "decoy"};
-  char buf[220];
-  snprintf(buf, sizeof(buf),
-    "{\"state\":\"%s\",\"blocked\":%s,\"treasures\":%d,\"target\":%d,\"decoys\":%d,\"cm\":%.1f,\"label\":\"%s\",\"ms\":%u}",
-    STATE_NAME[state], blocked ? "true" : "false", (int)treasures, MISSION_TARGET, (int)decoys,
-    (float)sonarCm, names[lastDet.label], (unsigned)lastDet.inferMs);
-  server.send(200, "application/json", buf);
+  char buf[440];
+  int n = snprintf(buf, sizeof(buf),
+    "{\"state\":\"%s\",\"blocked\":%s,\"treasures\":%d,\"target\":%d,\"decoys\":%d,\"fa\":%d,\"cm\":%.1f,\"label\":\"%s\",\"conf\":%.2f,\"ms\":%u,\"up\":%lu,\"gap\":%u,\"srv\":%u,\"sta\":%d}",
+    STATE_NAME[state], blocked ? "true" : "false", (int)treasures, MISSION_TARGET, (int)decoys, (int)falseAlarms,
+    (float)sonarCm, names[lastDet.label], (float)lastDet.conf, (unsigned)lastDet.inferMs, (unsigned long)(millis() / 1000),
+    (unsigned)loopGapMax, (unsigned)(++servedCount), (int)WiFi.softAPgetStationNum());
+  loopGapMax = 0;
+  c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", n);
+  c.write((const uint8_t*)buf, n);
+}
+
+void sendPage(WiFiClient& c) {
+  size_t n = strlen(PAGE);
+  c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: %u\r\n\r\n", (unsigned)n);
+  c.write((const uint8_t*)PAGE, n);
+}
+
+const int MAX_CONNS = 6;
+struct Conn {
+  WiFiClient c;
+  bool used = false;
+  unsigned long since = 0;
+  char line[96];        // the first line of the request, e.g. "GET /status?t=123 HTTP/1.1"
+  uint8_t len = 0;
+  bool lineDone = false;
+  uint8_t endRun = 0;   // counts the "\r\n\r\n" that ends the request headers
+};
+Conn conns[MAX_CONNS];
+
+void serviceWeb() {
+  for (;;) {                                   // take every waiting connection, never just one
+    WiFiClient n = web.accept();
+    if (!n) break;
+    int slot = -1;
+    for (int i = 0; i < MAX_CONNS; i++) if (!conns[i].used) { slot = i; break; }
+    if (slot < 0) { n.stop(); break; }
+    Conn& k = conns[slot];
+    k.c = n; k.used = true; k.since = millis(); k.len = 0; k.lineDone = false; k.endRun = 0;
+  }
+  for (int i = 0; i < MAX_CONNS; i++) {
+    Conn& k = conns[i];
+    if (!k.used) continue;
+    bool complete = false;
+    while (k.c.available() && !complete) {
+      char ch = (char)k.c.read();
+      if (!k.lineDone) {
+        if (ch == '\n') k.lineDone = true;
+        else if (k.len < sizeof(k.line) - 1) k.line[k.len++] = ch;
+      }
+      if (ch == '\r' || ch == '\n') { if (++k.endRun >= 4) complete = true; } else k.endRun = 0;
+    }
+    if (complete) {
+      k.line[k.len] = 0;
+      if (strncmp(k.line, "GET /status", 11) == 0) sendStatus(k.c);
+      else if (strncmp(k.line, "GET / ", 6) == 0 || strncmp(k.line, "GET /?", 6) == 0) sendPage(k.c);
+      else k.c.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      k.c.stop(); k.used = false;
+    } else if (!k.c.connected() || millis() - k.since > 2000) {   // silent or gone: drop it, do not wait
+      k.c.stop(); k.used = false;
+    }
+  }
 }
 #endif
 
@@ -423,15 +625,20 @@ void setup() {
   ledcWriteTone(PIN_BUZZER, 0);
   PCA9685_Setup();
 
+#if ENABLE_LEDS
+  strip.begin();
+  strip.setBrightness(20);   // a touch dimmer = less LED current; raise to 30-40 if you want punchier LEDs in the demo
+  leds(0, 0, 120);   // blue: booting
+#endif
+
   cameraOk = cameraSetup();
   Serial.println(cameraOk ? "Camera ready" : "CAMERA FAILED - driving without vision");
 
 #if ENABLE_WIFI
   WiFi.softAP("RoboQuest", "treasure123");
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
-  server.on("/", []() { server.send_P(200, "text/html", PAGE); });
-  server.on("/status", handleStatus);
-  server.begin();
+  WiFi.setTxPower(WIFI_POWER_13dBm);   // was 8.5 dBm (the weakest); a stronger signal loses fewer packets
+  web.begin();
+  web.setNoDelay(true);
 #endif
 
   detQ = xQueueCreate(1, sizeof(Detection));
@@ -445,7 +652,11 @@ void setup() {
 
 void loop() {
 #if ENABLE_WIFI
-  server.handleClient();
+  static unsigned long lastLoopMs = 0;
+  unsigned long nowMs = millis();
+  if (lastLoopMs && nowMs - lastLoopMs > loopGapMax) loopGapMax = nowMs - lastLoopMs;
+  lastLoopMs = nowMs;
+  serviceWeb();
 #endif
   static unsigned long lastPrint = 0;
   if (millis() - lastPrint > 500) {
