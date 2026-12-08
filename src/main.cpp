@@ -12,6 +12,8 @@
 #include <Wire.h>
 #include "esp_camera.h"
 #include "Freenove_4WD_Car_For_ESP32.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 // ---------------- Build switches ----------------
 #define USE_MODEL        1   // 1 = run the Edge Impulse model, 0 = no model
@@ -56,6 +58,8 @@ const unsigned long FALSE_ALARM_MS = 1500;     // shorter pause after a sighting
 const unsigned long LOOK_EVERY_MS = 500;      // drive this long, then stop for a sharp look (lower = looks more often, misses fewer cards but slower/jerkier; raise toward 800 if the run is too slow)
 const int LOOK_FRAMES = 2;                     // pictures per routine look when nothing is seen
 const long TURN_CLEAR_MS = 200;                // net steering time after a card that proves we now face a new direction
+#define ENABLE_SLEEP 1                         // 1 = go into deep sleep some time after the mission is complete
+const unsigned long SLEEP_AFTER_DONE_MS = 60000;   // how long the result stays on show before the robot sleeps
 const int MISSION_TARGET = 2;                  // treasures to find before the mission is complete
 
 // ---------------- Shared data ----------------
@@ -216,6 +220,41 @@ void updateObstacle() {
 }
 
 // ---------------- Control task: the state machine ----------------
+// ---------------- Deep sleep after the mission ----------------
+// During a mission the CPU can never sleep (sensors and motors need it every few ms). Once the mission is
+// DONE there is nothing left to do, so after SLEEP_AFTER_DONE_MS the robot switches everything off and
+// enters ESP32 deep sleep. No wake-up source is set: only the reset (EN) button starts it again.
+volatile bool sleepRequested = false;
+volatile long sleepInS = -1;           // seconds until sleep, shown on the dashboard (-1 = not counting)
+
+#if ENABLE_SLEEP
+void goToSleep() {
+  Serial.println("Mission complete - entering deep sleep. Press RESET to run again.");
+  Serial.flush();
+  Motor_Move(0, 0, 0, 0);
+  tone_(1500, 120); tone_(1000, 120); tone_(600, 250);     // falling notes: going to sleep
+  leds(0, 0, 0);
+  cameraOk = false;                    // the vision task stops touching the camera
+  vTaskDelay(pdMS_TO_TICKS(300));
+  esp_camera_deinit();                 // stops the camera clock
+#if ENABLE_WIFI
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+#endif
+  Wire.beginTransmission(0x5F);        // PCA9685 MODE1 = sleep: its oscillator stops, motor outputs stay off
+  Wire.write(0x00); Wire.write(0x10);
+  Wire.endTransmission();
+  ledcDetach(PIN_BUZZER);              // keep the buzzer, sonar trigger and LED data lines low while asleep
+  pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, LOW);
+  digitalWrite(PIN_TRIG, LOW);
+  gpio_hold_en(GPIO_NUM_2);
+  gpio_hold_en(GPIO_NUM_12);
+  gpio_hold_en(GPIO_NUM_32);
+  gpio_deep_sleep_hold_en();
+  esp_deep_sleep_start();              // does not return
+}
+#endif
+
 void controlTask(void*) {
   int votesX = 0, votesDecoy = 0, framesSeen = 0;   // INSPECT: what the still pictures showed
   float integ = 0, prevErr = 0;                      // PID memory
@@ -372,6 +411,13 @@ void controlTask(void*) {
 
       case ST_DONE:
         drive(0, 0);
+#if ENABLE_SLEEP
+        {
+          long leftMs = (long)SLEEP_AFTER_DONE_MS - (long)(millis() - stateSince);
+          sleepInS = leftMs > 0 ? (leftMs + 999) / 1000 : 0;
+          if (leftMs <= 0) sleepRequested = true;      // loop() does the actual shutdown
+        }
+#endif
         break;
     }
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -517,11 +563,12 @@ h1{font-size:26px;font-weight:600}.live{float:right;font-size:12px;color:#2ea043
 <div class="cell"><div class="k">Uptime</div><div class="v" id="up">-</div></div>
 </div>
 <div class="done" id="done">MISSION COMPLETE</div>
+<div class="prog" id="slp" style="text-align:center;margin-top:10px"></div>
 <div class="prog" id="dbg" style="margin-top:14px"></div>
 <script>
 var C={FOLLOW:'#1f6feb',INSPECT:'#d29922',ALIGN:'#d29922',FOUND:'#2ea043',RETURN:'#1f6feb',COOLDOWN:'#6e7681',DONE:'#2ea043'};
 function g(i){return document.getElementById(i)}
-var busy=false,okN=0,failN=0,lastOk=Date.now(),rt=0,rg=0,rs=0,rc=0;
+var wasDone=false,busy=false,okN=0,failN=0,lastOk=Date.now(),rt=0,rg=0,rs=0,rc=0;
 function dbg(){g('dbg').textContent='link: reply '+rt+' ms | ok '+okN+' | failed '+failN+' | last update '+((Date.now()-lastOk)/1000).toFixed(1)+' s ago | robot gap '+rg+' ms | served '+rs+' | clients '+rc}
 setInterval(dbg,200);
 async function u(){if(busy)return;busy=true;var t0=Date.now();var ac=new AbortController();var to=setTimeout(function(){ac.abort()},4000);try{
@@ -537,9 +584,10 @@ else if(j.label=='decoy'){s.textContent='decoy  '+(100*j.conf).toFixed(0)+'%';s.
 else{s.textContent='nothing';s.style.background='#21262d';s.style.color='#8b949e'}
 g('cm').textContent=j.cm<0?'clear':j.cm.toFixed(0)+' cm';
 g('ms').textContent=j.ms+' ms';g('up').textContent=j.up+' s';
-g('done').style.display=j.state=='DONE'?'block':'none';
+g('done').style.display=j.state=='DONE'?'block':'none';wasDone=j.state=='DONE';
+g('slp').textContent=(wasDone&&j.sl>=0)?'Robot goes to sleep in '+j.sl+' s. Press RESET to run again.':'';
 g('live').style.opacity=1;okN++;lastOk=Date.now();rt=lastOk-t0;rg=j.gap;rs=j.srv;rc=j.sta;
-}catch(e){g('live').style.opacity=0.15;failN++}
+}catch(e){g('live').style.opacity=0.15;failN++;if(wasDone)g('slp').textContent='Robot is asleep. Press RESET to run again.'}
 clearTimeout(to);busy=false}
 setInterval(u,250);u();
 document.addEventListener('visibilitychange',function(){if(!document.hidden)u()});
@@ -552,10 +600,10 @@ void sendStatus(WiFiClient& c) {
   const char* names[] = {"nothing", "X (treasure)", "decoy"};
   char buf[440];
   int n = snprintf(buf, sizeof(buf),
-    "{\"state\":\"%s\",\"blocked\":%s,\"treasures\":%d,\"target\":%d,\"decoys\":%d,\"fa\":%d,\"cm\":%.1f,\"label\":\"%s\",\"conf\":%.2f,\"ms\":%u,\"up\":%lu,\"gap\":%u,\"srv\":%u,\"sta\":%d}",
+    "{\"state\":\"%s\",\"blocked\":%s,\"treasures\":%d,\"target\":%d,\"decoys\":%d,\"fa\":%d,\"cm\":%.1f,\"label\":\"%s\",\"conf\":%.2f,\"ms\":%u,\"up\":%lu,\"gap\":%u,\"srv\":%u,\"sta\":%d,\"sl\":%ld}",
     STATE_NAME[state], blocked ? "true" : "false", (int)treasures, MISSION_TARGET, (int)decoys, (int)falseAlarms,
     (float)sonarCm, names[lastDet.label], (float)lastDet.conf, (unsigned)lastDet.inferMs, (unsigned long)(millis() / 1000),
-    (unsigned)loopGapMax, (unsigned)(++servedCount), (int)WiFi.softAPgetStationNum());
+    (unsigned)loopGapMax, (unsigned)(++servedCount), (int)WiFi.softAPgetStationNum(), (long)sleepInS);
   loopGapMax = 0;
   c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", n);
   c.write((const uint8_t*)buf, n);
@@ -619,6 +667,8 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\nRoboQuest mission v5");
+  gpio_deep_sleep_hold_dis();          // release the pins that were held low during deep sleep
+  gpio_hold_dis(GPIO_NUM_2); gpio_hold_dis(GPIO_NUM_12); gpio_hold_dis(GPIO_NUM_32);
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
   ledcAttachChannel(PIN_BUZZER, 2000, 10, 0);
@@ -651,6 +701,9 @@ void setup() {
 }
 
 void loop() {
+#if ENABLE_SLEEP
+  if (sleepRequested) goToSleep();
+#endif
 #if ENABLE_WIFI
   static unsigned long lastLoopMs = 0;
   unsigned long nowMs = millis();
