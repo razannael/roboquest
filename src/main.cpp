@@ -1,5 +1,3 @@
-// RoboQuest mission v5: line following + obstacle stop + stop-and-look treasure detection + PID alignment.
-//
 // Three things run at the same time, as FreeRTOS tasks:
 //   visionTask  (core 0, low priority)  : camera frame -> AI model -> "what do I see, and where"
 //   controlTask (core 1, high priority) : line sensors, ultrasonic, state machine, motors, buzzer
@@ -31,36 +29,35 @@
 #include "Freenove_WS2812_Lib_for_ESP32.h"
 #endif
 
-extern PCA9685 pca9685;  // motor driver object created in the Freenove file
+extern PCA9685 pca9685;  
 
-// ---------------- Pins and addresses ----------------
 const uint8_t ADDR_TRACKER = 0x20;
 const int PIN_TRIG = 12, PIN_ECHO = 15, PIN_BUZZER = 2;
 const int M1_IN1 = 15, M1_IN2 = 14, M2_IN1 = 9, M2_IN2 = 8;
 const int M3_IN1 = 12, M3_IN2 = 13, M4_IN1 = 10, M4_IN2 = 11;
 
 // ---------------- Tuning ----------------
-const int SPEED_FWD = 900, TURN_FAST = 2400, TURN_BACK = 1500;   // line following (out of 4095)
-const int PIVOT_SPEED = 2200;                                     // turning on the spot while aligning
+const int SPEED_FWD = 900, TURN_FAST = 2400, TURN_BACK = 1500;   
+const int PIVOT_SPEED = 2200;                                     
 const unsigned long LOST_TIMEOUT_MS = 1000;
 const float STOP_CM = 18.0, EMERGENCY_CM = 10.0, CLEAR_CM = 26.0; // obstacle distances
 
-const float MIN_CONF = 0.50;        // ignore detections the model is less sure about than this
-const int   CX_SIGN = 1;            // change to -1 if the robot turns AWAY from the card while aligning
-const float ALIGN_TOL = 0.20;       // "centred enough" — accept sooner so we don't lose the card hunting
-const float KP = 80.0, KI = 8.0, KD = 40.0;   // PID gains; output is a turn pulse length in milliseconds
+const float MIN_CONF = 0.50;        
+const int   CX_SIGN = 1;            
+const float ALIGN_TOL = 0.20;       
+const float KP = 80.0, KI = 8.0, KD = 40.0;   
 const int PULSE_MIN_MS = 35, PULSE_MAX_MS = 90;
-const long MAX_ALIGN_TURN_MS = 900; // stop aligning once we've pivoted this much total, so we keep our bearings
-const int INSPECT_FRAMES = 4;                  // pictures taken standing still before deciding
+const long MAX_ALIGN_TURN_MS = 900; 
+const int INSPECT_FRAMES = 4;                  
 const unsigned long ALIGN_TIMEOUT_MS = 12000;
-const unsigned long COOLDOWN_MS = 2000;        // after a card is handled, drive on this long before looking again (5000 was ~3/4 of a lap on the small oval, so the next cards were passed blind)
-const unsigned long FALSE_ALARM_MS = 1500;     // shorter pause after a sighting that was not confirmed
-const unsigned long LOOK_EVERY_MS = 500;      // drive this long, then stop for a sharp look (lower = looks more often, misses fewer cards but slower/jerkier; raise toward 800 if the run is too slow)
-const int LOOK_FRAMES = 2;                     // pictures per routine look when nothing is seen
-const long TURN_CLEAR_MS = 200;                // net steering time after a card that proves we now face a new direction
-#define ENABLE_SLEEP 1                         // 1 = go into deep sleep some time after the mission is complete
-const unsigned long SLEEP_AFTER_DONE_MS = 60000;   // how long the result stays on show before the robot sleeps
-const int MISSION_TARGET = 2;                  // treasures to find before the mission is complete
+const unsigned long COOLDOWN_MS = 2000;        
+const unsigned long FALSE_ALARM_MS = 1500;     
+const unsigned long LOOK_EVERY_MS = 500;      
+const int LOOK_FRAMES = 2;                    
+const long TURN_CLEAR_MS = 200;                
+#define ENABLE_SLEEP 1                         
+const unsigned long SLEEP_AFTER_DONE_MS = 60000;   
+const int MISSION_TARGET = 2;                 
 
 // ---------------- Shared data ----------------
 enum Label : uint8_t { LBL_NONE = 0, LBL_X = 1, LBL_DECOY = 2 };
@@ -107,10 +104,9 @@ void leds(int, int, int) {}
 void showStateLeds(State) {}
 #endif
 
-// ---------------- Low-level helpers ----------------
 int readTracker() {
   if (Wire.requestFrom(ADDR_TRACKER, (uint8_t)1) != 1) return -1;
-  return Wire.read() & 0x07;   // bit0 = left, bit1 = middle, bit2 = right; 1 = dark
+  return Wire.read() & 0x07;  
 }
 
 float readSonarCm() {
@@ -134,9 +130,7 @@ void setMotor(int in1, int in2, int speed, int direction) {
   else                { pca9685.setChannelPulseWidth(in1, 0);     pca9685.setChannelPulseWidth(in2, 0); }
 }
 
-void drive(int left, int right) {   // left pair, right pair; positive = forward
-  // Only talk to the motor driver when the command changes (refreshed every 200 ms). Repeating the same
-  // 8 I2C writes every 10 ms kept core 1 busy for nothing and left less time for the Wi-Fi status page.
+void drive(int left, int right) {   
   static int lastL = 99999, lastR = 99999;
   static unsigned long lastWr = 0;
   if (left == lastL && right == lastR && millis() - lastWr < 200) return;
@@ -147,16 +141,12 @@ void drive(int left, int right) {   // left pair, right pair; positive = forward
   setMotor(M4_IN1, M4_IN2, right, MOTOR_4_DIRECTION);
 }
 
-// Turn on the spot: dir = +1 turns right (clockwise), -1 turns left
 void pivot(int dir) { drive(dir * PIVOT_SPEED, -dir * PIVOT_SPEED); }
 
-// ---------------- Line following ----------------
 enum Dir { STRAIGHT, LEFT, RIGHT };
 Dir lastDir = STRAIGHT;
 unsigned long lastSeenMs = 0;
 
-// Net time spent steering left (-) or right (+) since the last handled card. Small corrections on a
-// straight cancel out; going round a corner builds it up. Used to tell "same card again" from "new card".
 volatile long turnBal = 0;
 unsigned long lastSteerMs = 0;
 Dir lastSteer = STRAIGHT;
@@ -194,7 +184,6 @@ void reacquireLine() {
   }
 }
 
-// ---------------- Obstacle check ----------------
 unsigned long lastSonarMs = 0;
 int nearCount = 0, clearCount = 0;
 
@@ -222,55 +211,54 @@ void updateObstacle() {
 // ---------------- Control task: the state machine ----------------
 // ---------------- Deep sleep after the mission ----------------
 // During a mission the CPU can never sleep (sensors and motors need it every few ms). Once the mission is
-// DONE there is nothing left to do, so after SLEEP_AFTER_DONE_MS the robot switches everything off and
-// enters ESP32 deep sleep. No wake-up source is set: only the reset (EN) button starts it again.
+// complete, the robot enters ESP32 deep sleep. No wake-up source is set: only the reset (EN) button starts it again.
 volatile bool sleepRequested = false;
-volatile long sleepInS = -1;           // seconds until sleep, shown on the dashboard (-1 = not counting)
+volatile long sleepInS = -1;           
 
 #if ENABLE_SLEEP
 void goToSleep() {
   Serial.println("Mission complete - entering deep sleep. Press RESET to run again.");
   Serial.flush();
   Motor_Move(0, 0, 0, 0);
-  tone_(1500, 120); tone_(1000, 120); tone_(600, 250);     // falling notes: going to sleep
+  tone_(1500, 120); tone_(1000, 120); tone_(600, 250);     
   leds(0, 0, 0);
-  cameraOk = false;                    // the vision task stops touching the camera
+  cameraOk = false;                    
   vTaskDelay(pdMS_TO_TICKS(300));
-  esp_camera_deinit();                 // stops the camera clock
+  esp_camera_deinit();                
 #if ENABLE_WIFI
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_OFF);
 #endif
-  Wire.beginTransmission(0x5F);        // PCA9685 MODE1 = sleep: its oscillator stops, motor outputs stay off
+  Wire.beginTransmission(0x5F);        
   Wire.write(0x00); Wire.write(0x10);
   Wire.endTransmission();
-  ledcDetach(PIN_BUZZER);              // keep the buzzer, sonar trigger and LED data lines low while asleep
+  ledcDetach(PIN_BUZZER);             
   pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, LOW);
   digitalWrite(PIN_TRIG, LOW);
   gpio_hold_en(GPIO_NUM_2);
   gpio_hold_en(GPIO_NUM_12);
   gpio_hold_en(GPIO_NUM_32);
   gpio_deep_sleep_hold_en();
-  esp_deep_sleep_start();              // does not return
+  esp_deep_sleep_start();              
 }
 #endif
 
 void controlTask(void*) {
-  int votesX = 0, votesDecoy = 0, framesSeen = 0;   // INSPECT: what the still pictures showed
+  int votesX = 0, votesDecoy = 0, framesSeen = 0;   
   float integ = 0, prevErr = 0;                      // PID memory
   int okFrames = 0, lostFrames = 0, skipFrames = 0;
-  long netTurnMs = 0;                                // how far we turned away from the line (+ = right)
+  long netTurnMs = 0;                                
   unsigned long stateSince = millis(), cooldownMs = COOLDOWN_MS;
-  bool ignoreObstacle = false;                       // true while driving past a card we have identified
-  bool routineLook = false;                          // true when we stopped on the timer, not for a sighting
+  bool ignoreObstacle = false;                      
+  bool routineLook = false;                          
   unsigned long lastLookMs = millis();
-  bool mustClear = false;                            // true after a card: the same card must not be counted again
+  bool mustClear = false;                          
   Label lastCard = LBL_NONE;
   lastSeenMs = millis();
 
   for (;;) {
     static int lastLed = -1;
-    if ((int)state != lastLed) { showStateLeds(state); lastLed = (int)state; }  // LED follows the state
+    if ((int)state != lastLed) { showStateLeds(state); lastLed = (int)state; }  
     Detection d;
     bool newFrame = xQueueReceive(detQ, &d, 0) == pdTRUE;
 
@@ -278,11 +266,10 @@ void controlTask(void*) {
       case ST_FOLLOW: {
         updateObstacle();
         bool sighting = newFrame && d.label != LBL_NONE;
-        if (sighting || millis() - lastLookMs > LOOK_EVERY_MS) {   // stop and look properly
+        if (sighting || millis() - lastLookMs > LOOK_EVERY_MS) {   
           routineLook = !sighting;
           drive(0, 0);
           if (sighting) tone_(1500, 40);
-          // A sighting counts as the first vote. A routine look skips one picture taken while still moving.
           votesX = (sighting && d.label == LBL_X) ? 1 : 0;
           votesDecoy = (sighting && d.label == LBL_DECOY) ? 1 : 0;
           if (sighting && d.label == LBL_X) prevErr = d.cx;
@@ -296,37 +283,36 @@ void controlTask(void*) {
         break;
       }
 
-      case ST_INSPECT:   // standing still; decide from several sharp pictures
+      case ST_INSPECT:   
         drive(0, 0);
         if (!newFrame) break;
-        if (skipFrames > 0) { skipFrames--; break; }   // this picture was taken while still moving
+        if (skipFrames > 0) { skipFrames--; break; }   
         framesSeen++;
         if (d.label == LBL_X)     { votesX++; prevErr = d.cx; }
         if (d.label == LBL_DECOY) votesDecoy++;
         if (routineLook && votesX + votesDecoy == 0 && framesSeen >= LOOK_FRAMES) {
-          lastLookMs = millis(); lastSeenMs = millis();   // routine look, nothing there: drive on
-          mustClear = false;                              // the last card is out of view
+          lastLookMs = millis(); lastSeenMs = millis();   
+          mustClear = false;                             
           state = ST_FOLLOW; stateSince = millis();
-        } else if (framesSeen >= INSPECT_FRAMES) {     // looked enough: let the majority label win
+        } else if (framesSeen >= INSPECT_FRAMES) {     
           Label seen = (votesX >= 2 && votesX > votesDecoy) ? LBL_X
                      : (votesDecoy >= 2 && votesDecoy > votesX) ? LBL_DECOY : LBL_NONE;
           if (mustClear && seen != LBL_NONE && seen == lastCard && labs(turnBal) < TURN_CLEAR_MS) {
-            // same kind of card, still in view, and we have not turned since: it is the card we just handled
             ignoreObstacle = true; cooldownMs = FALSE_ALARM_MS;
             lastSeenMs = millis(); lastLookMs = millis();
             state = ST_COOLDOWN; stateSince = millis();
-          } else if (votesX >= 2 && votesX > votesDecoy) {           // mostly X -> treasure
+          } else if (votesX >= 2 && votesX > votesDecoy) {           
             integ = 0; okFrames = 0; lostFrames = 0; skipFrames = 0; netTurnMs = 0;
             state = ST_ALIGN; stateSince = millis();
-          } else if (votesDecoy >= 2 && votesDecoy > votesX) { // mostly decoy -> note it, drive on
+          } else if (votesDecoy >= 2 && votesDecoy > votesX) { 
             decoys = decoys + 1;
             lastCard = LBL_DECOY; mustClear = true; turnBal = 0;
-            leds(200, 0, 0);                             // red flash for a decoy
+            leds(200, 0, 0);                           
             tone_(400, 250);
             ignoreObstacle = true; cooldownMs = COOLDOWN_MS;
             lastSeenMs = millis();
             state = ST_COOLDOWN; stateSince = millis();
-          } else {                                       // unsure (too few votes or a tie): no sound, move on
+          } else {                                       
             if (!routineLook) falseAlarms = falseAlarms + 1;
             ignoreObstacle = false; cooldownMs = FALSE_ALARM_MS;
             lastSeenMs = millis(); lastLookMs = millis();
@@ -335,24 +321,24 @@ void controlTask(void*) {
         }
         break;
 
-      case ST_ALIGN:   // standing still; turn in short pulses to centre the card, then always count it
-        if (millis() - stateSince > ALIGN_TIMEOUT_MS) { state = ST_FOUND; stateSince = millis(); break; }  // took too long: still count the confirmed treasure
+      case ST_ALIGN:  
+        if (millis() - stateSince > ALIGN_TIMEOUT_MS) { state = ST_FOUND; stateSince = millis(); break; }  
         if (!newFrame) break;
-        if (skipFrames > 0) { skipFrames--; break; }   // ignore a picture taken while we were turning
+        if (skipFrames > 0) { skipFrames--; break; }   
         if (d.label != LBL_X) {
-          if (++lostFrames >= 8) { state = ST_FOUND; stateSince = millis(); }   // lost sight, but it was already confirmed: count it, don't abandon it
+          if (++lostFrames >= 8) { state = ST_FOUND; stateSince = millis(); } 
           break;
         }
         lostFrames = 0;
         {
-          float err = d.cx;                                // the error: how far the card is from centre
+          float err = d.cx;                               
           if (fabsf(err) < ALIGN_TOL) {
             if (++okFrames >= 2) { state = ST_FOUND; stateSince = millis(); }
             break;
           }
           okFrames = 0;
-          integ = constrain(integ + err, -3.0f, 3.0f);     // I: accumulated error, limited
-          float deriv = err - prevErr;                     // D: change since the last picture
+          integ = constrain(integ + err, -3.0f, 3.0f);     
+          float deriv = err - prevErr;                     
           prevErr = err;
           float u = KP * err + KI * integ + KD * deriv;    // PID output, in milliseconds of turning
           int dir = u >= 0 ? 1 : -1;
@@ -361,7 +347,7 @@ void controlTask(void*) {
           vTaskDelay(pdMS_TO_TICKS(pulse));
           drive(0, 0);
           netTurnMs += dir * pulse;
-          if (labs(netTurnMs) > MAX_ALIGN_TURN_MS) { state = ST_FOUND; stateSince = millis(); break; }  // turned far enough; count it before we lose our bearings
+          if (labs(netTurnMs) > MAX_ALIGN_TURN_MS) { state = ST_FOUND; stateSince = millis(); break; }  
           skipFrames = 1;
         }
         break;
@@ -376,25 +362,25 @@ void controlTask(void*) {
         if (state == ST_DONE) { vTaskDelay(pdMS_TO_TICKS(300)); tone_(2000, 150); tone_(2500, 150); tone_(3000, 400); }
         break;
 
-      case ST_RETURN: {  // undo the alignment turn so we face our original heading again
+      case ST_RETURN: {  
         if (labs(netTurnMs) < 40 || millis() - stateSince > 3000) {
           drive(0, 0);
-          reacquireLine();                     // make sure the sensors are back over the line before driving
+          reacquireLine();                    
           lastDir = STRAIGHT;
           lastSeenMs = millis();
-          ignoreObstacle = true; cooldownMs = COOLDOWN_MS;   // what is ahead is a card we already handled
+          ignoreObstacle = true; cooldownMs = COOLDOWN_MS; 
           state = ST_COOLDOWN; stateSince = millis();
         } else {
-          int dir = netTurnMs > 0 ? -1 : 1;    // pivot opposite to the way we aligned
+          int dir = netTurnMs > 0 ? -1 : 1;    
           pivot(dir);
           vTaskDelay(pdMS_TO_TICKS(60));
           drive(0, 0);
-          netTurnMs += dir * 60;               // unwind the accumulated turn back toward zero
+          netTurnMs += dir * 60;              
         }
         break;
       }
 
-      case ST_COOLDOWN:   // drive on without reacting to cards, so we get past the one just handled
+      case ST_COOLDOWN:   
         if (ignoreObstacle) {
           blocked = false; nearCount = 0;
           followLine();
@@ -415,7 +401,7 @@ void controlTask(void*) {
         {
           long leftMs = (long)SLEEP_AFTER_DONE_MS - (long)(millis() - stateSince);
           sleepInS = leftMs > 0 ? (leftMs + 999) / 1000 : 0;
-          if (leftMs <= 0) sleepRequested = true;      // loop() does the actual shutdown
+          if (leftMs <= 0) sleepRequested = true;      
         }
 #endif
         break;
@@ -466,10 +452,7 @@ void runModel(camera_fb_t* fb, Detection& d) {
 }
 #endif
 
-// The model is the single biggest power/heat source on the board, so we only run it in the
-// states that actually look at cards (FOLLOW, INSPECT, ALIGN). In FOUND/RETURN/COOLDOWN/DONE
-// the camera core rests instead of classifying flat out. This cuts current draw (and the heat
-// in the regulator under the ESP) whenever the robot is driving past a card or has finished.
+
 static inline bool visionNeeded(State s) {
   return s == ST_FOLLOW || s == ST_INSPECT || s == ST_ALIGN;
 }
@@ -479,9 +462,9 @@ void visionTask(void*) {
   for (;;) {
     if (!cameraOk) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
 
-    if (!visionNeeded(state)) {            // nothing to look for right now: let the core idle
+    if (!visionNeeded(state)) {           
       Detection none = {LBL_NONE, 0, 0, ++frame, 0};
-      xQueueOverwrite(detQ, &none);        // clear any stale sighting so FOLLOW doesn't re-trigger on it
+      xQueueOverwrite(detQ, &none);        
       lastDet.label = LBL_NONE; lastDet.cx = 0; lastDet.conf = 0;
       lastDet.frame = none.frame; lastDet.inferMs = 0;
       vTaskDelay(pdMS_TO_TICKS(150));
@@ -505,8 +488,7 @@ void visionTask(void*) {
     xQueueOverwrite(detQ, &d);
     lastDet.label = d.label; lastDet.cx = d.cx; lastDet.conf = d.conf;
     lastDet.frame = d.frame; lastDet.inferMs = d.inferMs;
-    vTaskDelay(pdMS_TO_TICKS(20));   // pause briefly so the idle task can run (feeds the watchdog)
-  }
+    vTaskDelay(pdMS_TO_TICKS(20));   
 }
 
 bool cameraSetup() {
@@ -519,19 +501,19 @@ bool cameraSetup() {
   config.pin_sccb_sda = 26;  config.pin_sccb_scl = 27;
   config.pin_pwdn = -1;  config.pin_reset = -1;
   config.xclk_freq_hz = 10000000;
-  config.frame_size = FRAMESIZE_QVGA;         // 320 x 240, the same as the training photos
-  config.pixel_format = PIXFORMAT_GRAYSCALE;  // one byte per pixel
-  config.grab_mode = CAMERA_GRAB_LATEST;      // always hand over the newest frame
+  config.frame_size = FRAMESIZE_QVGA;         
+  config.pixel_format = PIXFORMAT_GRAYSCALE;  
+  config.grab_mode = CAMERA_GRAB_LATEST;      
   config.fb_location = CAMERA_FB_IN_PSRAM;
   config.fb_count = 2;
   if (esp_camera_init(&config) != ESP_OK) return false;
   sensor_t* s = esp_camera_sensor_get();
-  s->set_vflip(s, 0);       // same orientation as the training photos
+  s->set_vflip(s, 0);       
   s->set_hmirror(s, 0);
   return true;
 }
 
-// ---------------- Optional Wi-Fi status page ----------------
+// ----------------  Wi-Fi status page ----------------
 #if ENABLE_WIFI
 // A very small web server of our own. The stock Arduino WebServer talks to ONE connection at a time and
 // waits (up to seconds) on a connection that is open but silent, so a second device or a spare browser
@@ -593,7 +575,7 @@ setInterval(u,250);u();
 document.addEventListener('visibilitychange',function(){if(!document.hidden)u()});
 </script></body></html>)HTML";
 
-volatile uint32_t loopGapMax = 0;   // longest pause between two runs of loop() since the last status reply
+volatile uint32_t loopGapMax = 0;  
 uint32_t servedCount = 0;
 
 void sendStatus(WiFiClient& c) {
@@ -620,15 +602,15 @@ struct Conn {
   WiFiClient c;
   bool used = false;
   unsigned long since = 0;
-  char line[96];        // the first line of the request, e.g. "GET /status?t=123 HTTP/1.1"
+  char line[96];        
   uint8_t len = 0;
   bool lineDone = false;
-  uint8_t endRun = 0;   // counts the "\r\n\r\n" that ends the request headers
+  uint8_t endRun = 0;  
 };
 Conn conns[MAX_CONNS];
 
 void serviceWeb() {
-  for (;;) {                                   // take every waiting connection, never just one
+  for (;;) {                                  
     WiFiClient n = web.accept();
     if (!n) break;
     int slot = -1;
@@ -655,7 +637,7 @@ void serviceWeb() {
       else if (strncmp(k.line, "GET / ", 6) == 0 || strncmp(k.line, "GET /?", 6) == 0) sendPage(k.c);
       else k.c.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       k.c.stop(); k.used = false;
-    } else if (!k.c.connected() || millis() - k.since > 2000) {   // silent or gone: drop it, do not wait
+    } else if (!k.c.connected() || millis() - k.since > 2000) {   
       k.c.stop(); k.used = false;
     }
   }
@@ -667,7 +649,7 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\nRoboQuest mission v5");
-  gpio_deep_sleep_hold_dis();          // release the pins that were held low during deep sleep
+  gpio_deep_sleep_hold_dis();          
   gpio_hold_dis(GPIO_NUM_2); gpio_hold_dis(GPIO_NUM_12); gpio_hold_dis(GPIO_NUM_32);
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
@@ -677,8 +659,8 @@ void setup() {
 
 #if ENABLE_LEDS
   strip.begin();
-  strip.setBrightness(20);   // a touch dimmer = less LED current; raise to 30-40 if you want punchier LEDs in the demo
-  leds(0, 0, 120);   // blue: booting
+  strip.setBrightness(20);  
+  leds(0, 0, 120);   
 #endif
 
   cameraOk = cameraSetup();
